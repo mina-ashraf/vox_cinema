@@ -221,6 +221,9 @@ class Site:
     listing_headers: dict = field(default_factory=dict)
 
     read_seats: Optional[Callable] = None
+    # (free seats, all seats) for a showing; tells a sold-out show getting seats back from
+    # sales opening, since both look the same on the showtimes page.
+    seat_share: Optional[Callable] = None
 
     @property
     def default_cinema(self) -> str:
@@ -820,8 +823,11 @@ SEAT_MAP_POLLS = 15
 SEAT_MAP_POLL_DELAY = 3
 
 
-def vox_read_seats(st: Showtime, category: str, fetch) -> Optional[list[str]]:
-    """Read a guest seat map with cookies; GET only, never select or hold seats."""
+def vox_seat_cells(st: Showtime, fetch) -> list:
+    """Every real seat on a guest seat map ([] when VOX says sold out).
+
+    Reads with cookies, GET only: never selects or holds seats.
+    """
     with fetch.session() as get:
         response = get(st.href, VOX_HEADERS)
         if "/guest/processing" in response.url:
@@ -854,13 +860,20 @@ def vox_read_seats(st: Showtime, category: str, fetch) -> Optional[list[str]]:
         return []
     if message and "currently unavailable" in message.get_text(" ").casefold():
         raise SeatMapUnavailable(st.identity)
-    if not soup.select_one(".seating-plan td.seat:not(.blank)"):
+    seats = soup.select(".seating-plan td.seat:not(.blank)")
+    if not seats:
         raise ValueError("Unparseable VOX seat map")
-    if category.casefold() == "any":
-        seats = soup.select(".seating-plan td.seat:not(.blank)")
-    else:
+    return seats
+
+
+def vox_read_seats(st: Showtime, category: str, fetch) -> Optional[list[str]]:
+    """Free seat labels in one Seat category ("Any" for all); None when the category is absent."""
+    seats = vox_seat_cells(st, fetch)
+    if not seats:
+        return []
+    if category.casefold() != "any":
         seat_class = {"regular": "standard"}.get(category.casefold(), category.casefold())
-        seats = soup.select(f".seating-plan td.seat.{seat_class}:not(.blank)")
+        seats = [seat for seat in seats if seat_class in seat.get("class", [])]
     if not seats:
         return None
     free = [seat for seat in seats if "sold" not in seat.get("class", [])]
@@ -868,6 +881,12 @@ def vox_read_seats(st: Showtime, category: str, fetch) -> Optional[list[str]]:
     if any(label is None or not label["title"].strip() for label in labels):
         raise ValueError("Free seat is missing its label")
     return [label["title"] for label in labels]
+
+
+def vox_seat_share(st: Showtime, fetch) -> "tuple[int, int]":
+    """(free seats, all seats) for one showing."""
+    seats = vox_seat_cells(st, fetch)
+    return sum("sold" not in seat.get("class", []) for seat in seats), len(seats)
 
 
 SITES: "dict[str, Site]" = {
@@ -908,6 +927,7 @@ SITES: "dict[str, Site]" = {
         discovery_empty_is_expected=partial(vox_empty_is_expected, slug=""),
         movie_title=vox_movie_title,
         read_seats=vox_read_seats,
+        seat_share=vox_seat_share,
         cinema_names={
             "city-centre-alexandria": "City Centre Alexandria",
             "city-centre-almaza": "City Centre Almaza",
@@ -1436,7 +1456,7 @@ def run_movie_watch(watch: MovieWatch, fetch: Callable[[str, dict], str], state:
                state.get("movie_alerted", {}).get(watch.id, {}).items() if target >= today}
     posted = {identity: target for identity, target in
               state.get("movie_posted", {}).get(watch.id, {}).items() if target >= today}
-    bookable_new, posted_new = [], []
+    bookable_new, posted_new, reopened = [], [], []
     movie = ""
     failures = []
     alerts = []
@@ -1462,6 +1482,11 @@ def run_movie_watch(watch: MovieWatch, fetch: Callable[[str, dict], str], state:
                     key = target.strftime("%Y%m%d")
                     for st in selected:
                         if watch.notify_on != "published" and not st.soldout and st.identity not in alerted:
+                            if st.identity in posted:
+                                # Was greyed out, bookable now: sales opened or seats came back.
+                                if st.identity not in {r[2].identity for r in reopened}:
+                                    reopened.append((target, title, st, site))
+                                continue
                             alerted[st.identity] = key
                             bookable_new.append((target, title, st))
                         elif (watch.notify_on != "bookable" and st.identity not in posted
@@ -1471,10 +1496,11 @@ def run_movie_watch(watch: MovieWatch, fetch: Callable[[str, dict], str], state:
                 except Exception as exc:
                     log.error("[%s] failed %s: %s", watch.id, date_url, exc)
                     failures.append(f"{date_url}: {exc}")
+    quiet = sort_reopened(watch, reopened, fetch, alerted, bookable_new, failures)
     proposed = state
     if listed != state.get("movie_listed", {}).get(watch.id, []):
         proposed = {**state, "movie_listed": {**state.get("movie_listed", {}), watch.id: listed}}
-    if not bookable_new and not posted_new:
+    if not bookable_new and not posted_new and not quiet:
         return WatchResult(alerts, proposed, tuple(failures))
     for found, published in ((posted_new, True), (bookable_new, False)):
         if found:
@@ -1483,6 +1509,47 @@ def run_movie_watch(watch: MovieWatch, fetch: Callable[[str, dict], str], state:
     if watch.notify_on != "bookable":
         proposed = {**proposed, "movie_posted": {**state.get("movie_posted", {}), watch.id: posted}}
     return WatchResult(alerts, proposed, tuple(failures))
+
+
+# More greyed-out showings than this turning bookable in one run is VOX opening sales, so
+# they are announced straight away instead of reading every seat map first.
+SALES_OPEN_BATCH = 4
+
+
+def sort_reopened(watch: MovieWatch, reopened: list, fetch, alerted: dict,
+                  bookable_new: list, failures: list) -> bool:
+    """Showings that were greyed out and are bookable now.
+
+    VOX greys out sold-out and not-yet-on-sale showings the same way, so the seat map decides:
+    most seats free means sales opened (announced as Bookable); fewer than half free means a
+    sold-out show got seats back, which is marked without a message because Seat watches
+    announce those. A seat map that can't be read is decided on a later run.
+    Returns True when a showing was marked without a message.
+    """
+    quiet = False
+    check = len(reopened) <= SALES_OPEN_BATCH
+    for target, title, st, site in reopened:
+        key = target.strftime("%Y%m%d")
+        if check and site.seat_share is not None:
+            try:
+                free, total = site.seat_share(st, fetch)
+            except SeatMapUnavailable:
+                log.info("[%s] %s: seating plan temporarily unavailable - deciding next run",
+                         watch.id, st.identity)
+                continue
+            except Exception as exc:  # noqa: BLE001 - decide on a later run
+                failures.append(f"{st.href}: {exc}")
+                log.error("[%s] failed: %s", watch.id, failures[-1])
+                continue
+            if free * 2 < total or not total:
+                log.info("[%s] %s: seats came back to a sold-out showing (%d of %d free) - "
+                         "left to the seat watch", watch.id, st.identity, free, total)
+                alerted[st.identity] = key
+                quiet = True
+                continue
+        alerted[st.identity] = key
+        bookable_new.append((target, title, st))
+    return quiet
 
 
 def movie_alert(watch: MovieWatch, movie: str, found: list, published: bool) -> Alert:
@@ -1600,7 +1667,7 @@ def run_watch(watch: Watch | MovieWatch, fetch: Callable[[str, dict], str], stat
     """Evaluate one Watch, returning Alerts and proposed state without delivery.
 
     The caller commits proposed alert state after all Alerts have been delivered;
-    Seat watch re-arms may be committed without an Alert.
+    Seat watch re-arms and seats-back marks may be committed without an Alert.
     Failures accompany successful Movie pages in the result. No clock or sleep
     is used here unless the caller injects it.
     """
@@ -1685,7 +1752,9 @@ def main() -> int:
             for alert in alerts:
                 send_alert(cfg, alert)
                 log.info("[%s] Alert sent to %s", watch.id, ", ".join(alert.texts))
-            if next_state != state and (alerts or isinstance(watch, SeatWatch)):
+            # Every Alert was delivered above (a failed send skips this), so any state change
+            # can be kept, including ones made without an Alert.
+            if next_state != state:
                 state = next_state
                 changed = True
         except Exception as e:  # noqa: BLE001 — one watch must not sink the others
