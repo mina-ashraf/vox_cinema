@@ -1,51 +1,39 @@
 {
   "watches": [
     {
-      "id": "sense-almaza-oct29",
-      "site": "vox",
-      "movie_slug": "sense-and-sensibility",
-      "cinema_slug": "city-centre-almaza",
-      "target": {
-        "date": "2026-10-29"
-      },
-      "notify_on": "bookable"
-    },
-    {
-      "id": "avengers-doomsday",
+      "id": "doomsday-almaza-max-imax",
       "movie": {
         "vox": [
-          "avengers-doomsday",
-          "avengers-doomsday-infinity-vision"
-        ],
-        "scene": []
+          "avengers-doomsday-infinity-vision",
+          "avengers-doomsday"
+        ]
       },
-      "match": [
-        "doomsday"
-      ],
-      "cinemas": "all"
-    },
-    {
-      "id": "you-can-see-everything",
-      "movie": {
+      "match": {
         "vox": [
-          "you-can-see-everything"
-        ],
-        "scene": []
+          "doomsday"
+        ]
       },
-      "match": [
-        "see",
-        "everything"
+      "cinemas": [
+        "city-centre-almaza"
       ],
-      "cinemas": "all"
+      "experiences": [
+        "MAX",
+        "IMAX"
+      ],
+      "notify_on": "both",
+      "until": "2027-01-31",
+      "channels": [
+        "telegram"
+      ]
     },
     {
-      "id": "avengers-almaza-premium",
+      "id": "doomsday-almaza-max-imax-seats",
       "kind": "seat",
       "site": "vox",
       "movie": {
         "vox": [
-          "avengers-doomsday",
-          "avengers-doomsday-infinity-vision"
+          "avengers-doomsday-infinity-vision",
+          "avengers-doomsday"
         ]
       },
       "match": [
@@ -54,14 +42,43 @@
       "cinema_slug": "city-centre-almaza",
       "dates": {
         "from": "2026-12-16",
-        "to": "2026-12-18"
+        "to": "2026-12-31"
       },
-      "from": "18:00",
-      "category": "Premium",
-      "min_free": 2,
+      "from": "00:00",
+      "experiences": [
+        "MAX",
+        "IMAX"
+      ],
+      "category": "Any",
+      "min_free": 1,
       "channels": [
-        "telegram",
-        "discord"
+        "telegram"
+      ]
+    },
+    {
+      "id": "doomsday-almaza-other-screens",
+      "movie": {
+        "vox": [
+          "avengers-doomsday-infinity-vision",
+          "avengers-doomsday"
+        ]
+      },
+      "match": {
+        "vox": [
+          "doomsday"
+        ]
+      },
+      "cinemas": [
+        "city-centre-almaza"
+      ],
+      "experiences": [
+        "Standard",
+        "4DX",
+        "GOLD"
+      ],
+      "until": "2027-01-31",
+      "channels": [
+        "telegram"
       ]
     }
   ]

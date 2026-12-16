@@ -136,6 +136,10 @@ class MovieWatch:
     channels: list[str] = field(default_factory=lambda: ["telegram", "discord"])
     mention: list[str] = field(default_factory=list)
     match: dict[str, list[str]] = field(default_factory=dict)
+    # Screen types to keep (e.g. ["MAX", "IMAX"]), matched case-insensitively; empty = all.
+    experiences: list[str] = field(default_factory=list)
+    # When to message about a New Showtime: "bookable" (default), "published", or "both".
+    notify_on: str = "bookable"
 
 
 @dataclass(frozen=True)
@@ -329,6 +333,27 @@ def parse_seat_settings(entry: dict, where: str) -> dict:
                 earliest=earliest, category=category.strip(), min_free=minimum)
 
 
+MOVIE_NOTIFY_ON = ("bookable", "published", "both")
+
+
+def parse_experiences(e: dict, where: str) -> list[str]:
+    """Optional screen-type filter for Movie and Seat watches: a non-empty list of names."""
+    if "experiences" not in e:
+        return []
+    names = e["experiences"]
+    if (not isinstance(names, list) or not names
+            or any(not isinstance(name, str) or not name.strip() for name in names)):
+        raise RuntimeError(f"{where}: experiences must be a non-empty list of screen types, "
+                           f"e.g. [\"MAX\", \"IMAX\"]")
+    return [name.strip() for name in names]
+
+
+def wants_experience(watch: "MovieWatch", st: "Showtime") -> bool:
+    """True when the Watch has no screen-type filter or the Showtime's screen type is listed."""
+    return not watch.experiences or st.experience.strip().casefold() in {
+        name.casefold() for name in watch.experiences}
+
+
 def load_watches(path: Path, default_timezone: str = "Africa/Cairo") -> "list[Watch | MovieWatch]":
     """Parse and validate watches.json into Watch objects.
 
@@ -361,7 +386,7 @@ def load_watches(path: Path, default_timezone: str = "Africa/Cairo") -> "list[Wa
         elif "kind" in e:
             raise RuntimeError(f"{where}: unknown Watch kind {e['kind']!r}")
         if "movie" in e:
-            if any(key in e for key in ("site", "movie_slug", "cinema_slug", "target", "base_url", "notify_on")):
+            if any(key in e for key in ("site", "movie_slug", "cinema_slug", "target", "base_url")):
                 raise RuntimeError(f"{where}: cannot mix Date watch and Movie watch shapes")
             movie = e["movie"]
             if not isinstance(movie, dict):
@@ -403,11 +428,16 @@ def load_watches(path: Path, default_timezone: str = "Africa/Cairo") -> "list[Wa
                 except (ValueError, AttributeError) as exc:
                     raise RuntimeError(f"{where}: until must be YYYY-MM-DD, got {e['until']!r}") from exc
             channels, mention = parse_channels_and_mentions(e, where)
+            notify_on = e.get("notify_on", "bookable")
+            if notify_on not in MOVIE_NOTIFY_ON:
+                raise RuntimeError(f"{where}: Movie watch notify_on must be one of {list(MOVIE_NOTIFY_ON)}")
             cls = SeatWatch if seat else MovieWatch
+            extra = {} if seat else {"notify_on": notify_on}
             watches.append(cls(id=wid, movie=movie, timezone=tz, cinemas=cinemas, until=until,
-                               channels=channels, mention=mention, match=match, **(seat or {})))
+                               channels=channels, mention=mention, match=match,
+                               experiences=parse_experiences(e, where), **extra, **(seat or {})))
             continue
-        if "cinemas" in e or "until" in e or "match" in e:
+        if "cinemas" in e or "until" in e or "match" in e or "experiences" in e:
             raise RuntimeError(f"{where}: cannot mix Date watch and Movie watch shapes")
 
         site = str(e.get("site") or "").strip().lower()
@@ -826,8 +856,11 @@ def vox_read_seats(st: Showtime, category: str, fetch) -> Optional[list[str]]:
         raise SeatMapUnavailable(st.identity)
     if not soup.select_one(".seating-plan td.seat:not(.blank)"):
         raise ValueError("Unparseable VOX seat map")
-    seat_class = {"regular": "standard"}.get(category.casefold(), category.casefold())
-    seats = soup.select(f".seating-plan td.seat.{seat_class}:not(.blank)")
+    if category.casefold() == "any":
+        seats = soup.select(".seating-plan td.seat:not(.blank)")
+    else:
+        seat_class = {"regular": "standard"}.get(category.casefold(), category.casefold())
+        seats = soup.select(f".seating-plan td.seat.{seat_class}:not(.blank)")
     if not seats:
         return None
     free = [seat for seat in seats if "sold" not in seat.get("class", [])]
@@ -1082,7 +1115,8 @@ def load_state(path: Path, watches: "Optional[list[Watch | MovieWatch]]" = None)
         return {"notified_for": {}}
 
     state = json.loads(path.read_text(encoding="utf-8"))
-    movie_state = {key: state[key] for key in ("movie_alerted", "movie_listed", "seat_alerted") if key in state}
+    movie_state = {key: state[key] for key in ("movie_alerted", "movie_posted", "movie_listed", "seat_alerted")
+                   if key in state}
     notified = state.get("notified_for")
     if isinstance(notified, dict):
         return {**movie_state, "notified_for": notified}
@@ -1099,11 +1133,22 @@ def save_state(path: Path, state: dict) -> None:
 # ------------------------------------------------------------------------------ run
 
 
-def format_movie_message(channel: str, movie: str, groups: dict, count: int) -> str:
-    """Render New Showtimes grouped Cinema -> date -> Experience for one Channel."""
+def format_movie_message(channel: str, movie: str, groups: dict, count: int,
+                         published: bool = False, more_to_come: bool = False) -> str:
+    """Render New Showtimes grouped Cinema -> date -> Experience for one Channel.
+
+    `published` renders the posted-times message: Not bookable times are plain text, and
+    `more_to_come` adds that another message follows when booking opens.
+    """
     adapter = CHANNELS[channel]
     name = adapter.bold(movie)
-    lines = [f"\U0001f3ac {name} is now bookable! {count} New Showtime{'' if count == 1 else 's'}"]
+    plural = '' if count == 1 else 's'
+    if published:
+        lines = [f"\U0001f5d3 {name}: {count} new showtime{plural} posted"]
+        if more_to_come:
+            lines.append("Not bookable right now. You'll get another message the moment you can book.")
+    else:
+        lines = [f"\U0001f3ac {name} is now bookable! {count} New Showtime{plural}"]
     for cinema, dates in groups.items():
         lines.extend(["", f"\U0001f4cd {adapter.escape(cinema)}"])
         for target, experiences in sorted(dates.items()):
@@ -1111,7 +1156,10 @@ def format_movie_message(channel: str, movie: str, groups: dict, count: int) -> 
             for experience, times in experiences.items():
                 lines.extend(["", adapter.bold(experience)])
                 for st in times:
-                    lines.append("\u2022 " + adapter.link(st))
+                    if st.soldout or not st.href:
+                        lines.append(f"\u2022 {adapter.escape(st.time)} (not bookable)")
+                    else:
+                        lines.append("\u2022 " + adapter.link(st))
     return "\n".join(lines)
 
 
@@ -1296,11 +1344,18 @@ def matched_movies(watch: MovieWatch, name: str, site: Site, fetch, listed: list
 
 def run_movie_watch(watch: MovieWatch, fetch: Callable[[str, dict], str], state: dict,
                     now: datetime) -> WatchResult:
-    """Collect New Showtimes through Site adapters, retaining successful pages on failure."""
+    """Collect New Showtimes through Site adapters, retaining successful pages on failure.
+
+    `movie_alerted` records Showtimes announced as Bookable; `movie_posted` (only for
+    notify_on "published"/"both") records Showtimes announced as posted. A "both" Watch
+    announces a Not bookable Showtime when it appears and again when it turns Bookable.
+    """
+    today = now.strftime("%Y%m%d")
     alerted = {identity: target for identity, target in
-               state.get("movie_alerted", {}).get(watch.id, {}).items()
-               if target >= now.strftime("%Y%m%d")}
-    groups = {}
+               state.get("movie_alerted", {}).get(watch.id, {}).items() if target >= today}
+    posted = {identity: target for identity, target in
+              state.get("movie_posted", {}).get(watch.id, {}).items() if target >= today}
+    bookable_new, posted_new = [], []
     movie = ""
     failures = []
     alerts = []
@@ -1312,31 +1367,56 @@ def run_movie_watch(watch: MovieWatch, fetch: Callable[[str, dict], str], state:
         selected = matched_movies(watch, name, site, fetch, listed, alerts, failures)
         for slug, source, discovery, targets in discover_movie_dates(
                 watch, site, selected, fetch, failures, now):
+            title = site.movie_title(discovery, slug)
             if not movie:
-                movie = site.movie_title(discovery, slug)
+                movie = title
             for target in targets:
                 if target < now.date():
                     continue
                 date_url = source.build_url(target)
                 try:
                     showtimes = fetch_showtimes(watch, site, source, fetch, discovery, target, slug)
-                    selected = filter_cinemas(watch, site, showtimes, date_url)
-                    for st in new_showtimes(selected, alerted, target):
-                        groups.setdefault(st.cinema, {}).setdefault(target, {}).setdefault(st.experience, []).append(st)
+                    selected = [st for st in filter_cinemas(watch, site, showtimes, date_url)
+                                if wants_experience(watch, st)]
+                    key = target.strftime("%Y%m%d")
+                    for st in selected:
+                        if watch.notify_on != "published" and not st.soldout and st.identity not in alerted:
+                            alerted[st.identity] = key
+                            bookable_new.append((target, title, st))
+                        elif (watch.notify_on != "bookable" and st.identity not in posted
+                              and st.identity not in alerted):
+                            posted[st.identity] = key
+                            posted_new.append((target, title, st))
                 except Exception as exc:
                     log.error("[%s] failed %s: %s", watch.id, date_url, exc)
                     failures.append(f"{date_url}: {exc}")
     proposed = state
     if listed != state.get("movie_listed", {}).get(watch.id, []):
         proposed = {**state, "movie_listed": {**state.get("movie_listed", {}), watch.id: listed}}
-    if not groups:
+    if not bookable_new and not posted_new:
         return WatchResult(alerts, proposed, tuple(failures))
-    count = sum(len(times) for dates in groups.values()
-                for experiences in dates.values() for times in experiences.values())
-    texts = {channel: CHANNELS[channel].mention_prefix(watch.mention) +
-             format_movie_message(channel, movie, groups, count) for channel in watch.channels}
+    for found, published in ((posted_new, True), (bookable_new, False)):
+        if found:
+            alerts.append(movie_alert(watch, movie, found, published))
     proposed = {**proposed, "movie_alerted": {**state.get("movie_alerted", {}), watch.id: alerted}}
-    return WatchResult(alerts + [Alert(texts=texts, mentions=list(watch.mention))], proposed, tuple(failures))
+    if watch.notify_on != "bookable":
+        proposed = {**proposed, "movie_posted": {**state.get("movie_posted", {}), watch.id: posted}}
+    return WatchResult(alerts, proposed, tuple(failures))
+
+
+def movie_alert(watch: MovieWatch, movie: str, found: list, published: bool) -> Alert:
+    """One message for a batch of (date, title, Showtime); names the version when titles differ."""
+    titles = list(dict.fromkeys(title for _, title, _ in found))
+    groups: dict = {}
+    for target, title, st in found:
+        label = st.experience if len(titles) == 1 else f"{st.experience} \u00b7 {title}"
+        groups.setdefault(st.cinema, {}).setdefault(target, {}).setdefault(label, []).append(st)
+    headline = titles[0] if len(titles) == 1 else min(titles, key=len)
+    texts = {channel: CHANNELS[channel].mention_prefix(watch.mention) +
+             format_movie_message(channel, headline, groups, len(found), published=published,
+                                  more_to_come=published and watch.notify_on == "both")
+             for channel in watch.channels}
+    return Alert(texts=texts, mentions=list(watch.mention))
 
 
 def seat_alert(watch: SeatWatch, movie: str, target: date, st: Showtime,
@@ -1344,7 +1424,8 @@ def seat_alert(watch: SeatWatch, movie: str, target: date, st: Showtime,
     texts = {}
     for name in watch.channels:
         adapter = CHANNELS[name]
-        lines = [f"🪑 {len(labels)} {adapter.escape(watch.category)} seats free — {adapter.bold(movie)}",
+        kind = "" if watch.category.casefold() == "any" else adapter.escape(watch.category) + " "
+        lines = [f"🪑 {len(labels)} {kind}seats free — {adapter.bold(movie)}",
                  adapter.escape(st.cinema), f"{target:%A, %B} {target.day}, {target:%Y}",
                  f"{adapter.escape(st.time)} — {adapter.escape(st.experience)}",
                  f"Free seats: {len(labels)}", adapter.escape(", ".join(labels[:10]) + (", …" if len(labels) > 10 else "")),
@@ -1375,13 +1456,19 @@ def run_seat_watch(watch: SeatWatch, fetch, state: dict, now: datetime) -> Watch
                 log.error("[%s] failed: %s", watch.id, failures[-1])
                 continue
             for st in showtimes:
-                if st.soldout or st.identity in seen:
+                if st.identity in seen or not wants_experience(watch, st):
                     continue
                 try:
                     start = datetime.strptime(st.time.replace(" ", "").upper(), "%I:%M%p").strftime("%H:%M")
                     if start < watch.earliest:
                         continue
                     seen.add(st.identity)
+                    if st.soldout:
+                        # Not bookable means no seat can be bought now: re-arm, so seats coming back
+                        # after VOX greys out a full house are announced again.
+                        if st.identity in fired:
+                            fired.remove(st.identity)
+                        continue
                     labels = site.read_seats(st, watch.category, fetch)
                     if labels is None:
                         log.info("[%s] %s: Seat category %s absent - skipping", watch.id, st.identity, watch.category)

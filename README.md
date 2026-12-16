@@ -113,6 +113,23 @@ and/or `match` use the same discovery as Movie watches. Only currently Bookable
 Showtimes at the selected Cinema are checked. Alerts include up to ten free seat
 labels and the Showtime booking link. Channels and Discord mentions work as above.
 
+### Screen types and any seat
+
+Movie and Seat watches accept an optional `"experiences"` list, for example
+`["MAX", "IMAX"]`. Only Showtimes on those screen types are alerted or have their seat maps
+read; names ignore case and must match VOX's labels exactly (`MAX`, `IMAX`, `Standard`,
+`GOLD`, `4DX`, `Kids`). Leave it out to keep every screen type. Date watches don't support it.
+
+A Movie watch also accepts `"notify_on"`: `"bookable"` (default) messages when a New
+Showtime can be bought; `"published"` messages once when it first appears, bookable or not;
+`"both"` messages when a Not bookable Showtime appears and again when it turns Bookable.
+When one message covers two titles (e.g. both Doomsday versions), each screen type is
+labelled with its title.
+
+A Seat watch with `"category": "Any"` counts every seat in the hall, whatever its type.
+When a Showtime it already alerted about turns Not bookable (VOX greys out full houses),
+the watch re-arms, so seats coming back are announced again.
+
 ### 🅰️ VOX only
 
 ```json
