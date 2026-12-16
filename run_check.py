@@ -59,20 +59,21 @@ def save_health(health: dict, path: Path = HEALTH_PATH) -> None:
 
 def reason(errors: list[str]) -> str:
     if any("HTTP 403" in message for message in errors):
-        return "the VOX website refused the checks (HTTP 403, its firewall blocked them)."
+        return "the VOX firewall blocked the checks (HTTP 403)"
     if errors:
         text = errors[-1]
         return text if len(text) <= 200 else text[:197] + "..."
     return "Unknown error; see GitHub → Actions."
 
 
-def notify(text: str) -> bool:
-    """Send one plain message to every Channel the Watches use. True if all got it."""
+def notify(build) -> bool:
+    """Send one message to every Channel the Watches use. `build(adapter)` renders it for a
+    Channel (so headings can be bold). True if every Channel got it."""
     path, timezone = cs.watch_defaults(os.environ)
     watches = cs.load_watches(path, timezone)
     cfg = cs.load_config(watches, os.environ)
     channels = list(dict.fromkeys(channel for watch in watches for channel in watch.channels))
-    texts = {channel: cs.CHANNELS[channel].escape(text) for channel in channels}
+    texts = {channel: build(cs.CHANNELS[channel]) for channel in channels}
     try:
         cs.send_alert(cfg, cs.Alert(texts=texts, mentions=[]))
         return True
@@ -81,9 +82,33 @@ def notify(text: str) -> bool:
         return False
 
 
-def local_time(now: datetime) -> str:
+def local_time(moment: datetime, now: datetime) -> str:
+    """'19:00', or '19:00 on Wed 16 Dec' when it isn't today."""
     _, timezone = cs.watch_defaults(os.environ)
-    return now.astimezone(ZoneInfo(timezone)).strftime("%H:%M on %a %d %b")
+    zone = ZoneInfo(timezone)
+    local = moment.astimezone(zone)
+    text = local.strftime("%H:%M")
+    if local.date() != now.astimezone(zone).date():
+        text += f" on {local:%a} {local.day} {local:%b}"
+    return text
+
+
+def problem_message(failed: int, since: str, why: str):
+    def build(adapter):
+        return "\n".join([
+            f"⚠️ {adapter.bold('BOT PROBLEM')} · alerts delayed",
+            f"Checks failing since {since} ({failed} in a row)",
+            "Reason: " + adapter.escape(why),
+            "Retrying every 10 min. You'll get ✅ when it's fixed."])
+    return build
+
+
+def recovered_message(since: str):
+    def build(adapter):
+        return "\n".join([
+            f"✅ {adapter.bold('BOT BACK TO NORMAL')}",
+            f"Working again since {since}. Anything missed was checked just now."])
+    return build
 
 
 def run(main=cs.main, send=notify, now: datetime | None = None,
@@ -102,9 +127,7 @@ def run(main=cs.main, send=notify, now: datetime | None = None,
     health = load_health(path)
     if code == 0:
         if health.get("warned"):
-            sent = send("✅ VOX alerts are working again\n"
-                        f"Checks have been reading VOX normally since {local_time(now)}. "
-                        "Anything that changed while they were blocked was checked just now.")
+            sent = send(recovered_message(local_time(now, now)))
             if not sent:
                 return 0  # keep the warning on record and try again next run
         save_health({}, path)
@@ -119,12 +142,8 @@ def run(main=cs.main, send=notify, now: datetime | None = None,
         return 0
     if not health.get("warned"):
         since = datetime.fromisoformat(health["since"])
-        health["warned"] = bool(send(
-            "⚠️ VOX alerts: checks are failing\n"
-            f"The last {failed} checks (since {local_time(since)}) could not read VOX, "
-            "so new showtimes and seats may be delayed.\n"
-            f"Reason: {reason(collector.messages)}\n"
-            "It keeps trying every 10 minutes and will message you when it works again."))
+        health["warned"] = bool(send(problem_message(failed, local_time(since, now),
+                                                     reason(collector.messages))))
     save_health(health, path)
     return 1 if (failed - THRESHOLD) % REMIND_EVERY == 0 else 0
 

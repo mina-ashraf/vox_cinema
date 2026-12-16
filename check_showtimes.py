@@ -1133,33 +1133,112 @@ def save_state(path: Path, state: dict) -> None:
 # ------------------------------------------------------------------------------ run
 
 
+# Screen types announced with priority (loud) messages, and the mark each one gets.
+PRIORITY_SCREENS = {"max": "\U0001f525", "imax": "\U0001f48e"}
+SCREEN_EMOJI = {**PRIORITY_SCREENS, "standard": "\U0001f39e\ufe0f", "gold": "\U0001f947",
+                "4dx": "\U0001f300", "kids": "\U0001f9f8"}
+RED_BAR = "\U0001f7e5" * 10
+TIMES_PER_LINE = 8
+CLOCKS = "\U0001f55b\U0001f550\U0001f551\U0001f552\U0001f553\U0001f554\U0001f555\U0001f556\U0001f557\U0001f558\U0001f559\U0001f55a"
+HALF_CLOCKS = "\U0001f567\U0001f55c\U0001f55d\U0001f55e\U0001f55f\U0001f560\U0001f561\U0001f562\U0001f563\U0001f564\U0001f565\U0001f566"
+
+
+def is_priority(experience: str) -> bool:
+    return experience.strip().casefold() in PRIORITY_SCREENS
+
+
+def screen_emoji(experience: str) -> str:
+    return SCREEN_EMOJI.get(experience.strip().casefold(), "\U0001f3ac")
+
+
+def short_date(target: date) -> str:
+    return f"{target:%a} {target.day} {target:%b}"
+
+
+def clock(time_text: str) -> str:
+    """A clock face for a showtime like '6:15pm' or '04:00 PM'."""
+    m = re.match(r"\s*(\d{1,2}):(\d{2})", time_text)
+    if not m:
+        return "\U0001f552"
+    hour, minute = int(m.group(1)) % 12, int(m.group(2))
+    return (HALF_CLOCKS if minute >= 30 else CLOCKS)[hour]
+
+
+def split_title(title: str) -> "tuple[str, str]":
+    """'Avengers: Doomsday (Infinity Vision)' -> ('Avengers: Doomsday', 'Infinity Vision')."""
+    m = re.match(r"^(.*?)\s*\(([^()]+)\)\s*$", title)
+    return (m.group(1), m.group(2)) if m else (title, "")
+
+
+def title_markup(adapter, title: str) -> str:
+    base, version = split_title(title)
+    return adapter.bold(base) + (f" \u2728 {adapter.escape(version)}" if version else "")
+
+
 def format_movie_message(channel: str, movie: str, groups: dict, count: int,
                          published: bool = False, more_to_come: bool = False) -> str:
-    """Render New Showtimes grouped Cinema -> date -> Experience for one Channel.
+    """Render New Showtimes grouped Cinema -> date -> screen for one Channel.
 
-    `published` renders the posted-times message: Not bookable times are plain text, and
-    `more_to_come` adds that another message follows when booking opens.
+    `groups` keys at the screen level are an Experience, or (Experience, version tag) when one
+    message covers two versions of a movie. A message with MAX/IMAX times is a priority
+    message (loud red header); the rest are calm. `published` renders the posted-times
+    message, where Not bookable times are plain text; `more_to_come` says another message
+    follows when booking opens.
     """
     adapter = CHANNELS[channel]
-    name = adapter.bold(movie)
-    plural = '' if count == 1 else 's'
-    if published:
-        lines = [f"\U0001f5d3 {name}: {count} new showtime{plural} posted"]
-        if more_to_come:
-            lines.append("Not bookable right now. You'll get another message the moment you can book.")
+    keys = [key if isinstance(key, tuple) else (key, "")
+            for dates in groups.values() for screens in dates.values() for key in screens]
+    screens = list(dict.fromkeys(experience for experience, _ in keys))
+    priority = [screen for screen in screens if is_priority(screen)]
+    label = " + ".join(screen.upper() for screen in priority)
+    marks = "".join(PRIORITY_SCREENS[screen.strip().casefold()] for screen in priority)
+    new = f"{count} new time{'' if count == 1 else 's'}"
+    cinemas = list(groups)
+    where = (f"\U0001f4cd {adapter.escape(cinemas[0])} \u00b7 {new}" if len(cinemas) == 1
+             else f"\U0001f4cd {len(cinemas)} cinemas \u00b7 {new}")
+    all_closed = all(st.soldout or not st.href for dates in groups.values()
+                     for screen_times in dates.values() for times in screen_times.values() for st in times)
+
+    if priority and not published:
+        lines = [f"\U0001f6a8{marks} {adapter.bold(label + ' BOOKING OPEN')} {marks}\U0001f6a8", RED_BAR,
+                 f"\U0001f3ac {title_markup(adapter, movie)}", where]
+    elif priority:
+        lines = [f"\u23f3 {adapter.bold(label + ' TIMES POSTED')} \u00b7 "
+                 + ("not bookable right now" if all_closed else "some not bookable yet"),
+                 f"\U0001f3ac {title_markup(adapter, movie)}", where]
     else:
-        lines = [f"\U0001f3ac {name} is now bookable! {count} New Showtime{plural}"]
+        head = "New times posted" if published else "New times"
+        icon = "\u23f3" if published else "\U0001f3ac"
+        lines = [f"{icon} {adapter.bold(head)} \u00b7 "
+                 + adapter.escape(" / ".join(screens)),
+                 f"{title_markup(adapter, movie)} \u00b7 " + where.split(" ", 1)[1]]
+
     for cinema, dates in groups.items():
-        lines.extend(["", f"\U0001f4cd {adapter.escape(cinema)}"])
-        for target, experiences in sorted(dates.items()):
-            lines.append(f"\U0001f4c5 {target:%A, %B} {target.day}, {target:%Y}")
-            for experience, times in experiences.items():
-                lines.extend(["", adapter.bold(experience)])
+        if len(cinemas) > 1:
+            lines.extend(["", f"\U0001f4cd {adapter.bold(cinema)}"])
+        for target, screen_times in sorted(dates.items()):
+            lines.extend(["", f"\U0001f4c5 {adapter.bold(short_date(target))}"])
+            for key, times in screen_times.items():
+                experience, tag = key if isinstance(key, tuple) else (key, "")
+                name = adapter.bold(experience) if is_priority(experience) else adapter.escape(experience)
+                if tag:
+                    name += " " + adapter.escape(tag)
+                shown = []
                 for st in times:
                     if st.soldout or not st.href:
-                        lines.append(f"\u2022 {adapter.escape(st.time)} (not bookable)")
+                        shown.append(adapter.escape(st.time) + ("" if all_closed else " (not bookable)"))
                     else:
-                        lines.append("\u2022 " + adapter.link(st))
+                        shown.append(adapter.link(st))
+                # At most TIMES_PER_LINE per line, so no line can outgrow a Telegram message.
+                rows = [shown[i:i + TIMES_PER_LINE] for i in range(0, len(shown), TIMES_PER_LINE)]
+                lines.append(f"{screen_emoji(experience)} {name}  \u2502 " + " \u00b7 ".join(rows[0]))
+                lines.extend("      \u21b3 " + " \u00b7 ".join(row) for row in rows[1:])
+
+    if priority and not published:
+        lines.extend([RED_BAR, "\U0001f446 Tap a time to pick your seats"])
+    elif more_to_come:
+        nxt = f"\U0001f6a8 {adapter.bold(label + ' BOOKING OPEN')}" if priority else "another message"
+        lines.extend(["", f"\U0001f514 You'll get {nxt} the moment you can book."])
     return "\n".join(lines)
 
 
@@ -1305,9 +1384,11 @@ def matches_movie(slug: str, title: str, keywords: list[str]) -> bool:
 
 
 def listed_alert(watch: MovieWatch, title: str, cinema: str, url: str) -> Alert:
-    texts = {name: adapter.mention_prefix(watch.mention) +
-             f"\U0001f440 {adapter.bold(title)} just listed at {adapter.escape(cinema)}\n" +
-             adapter.link(Showtime(time="Movie page", href=url))
+    texts = {name: adapter.mention_prefix(watch.mention) + "\n".join([
+                 f"\U0001f440 {adapter.bold('NEW ON ' + cinema)}",
+                 f"\U0001f3ac {title_markup(adapter, title)} was just added.",
+                 "You'll get alerts when its times can be booked.",
+                 "\U0001f517 " + adapter.link(Showtime(time="Open the movie page", href=url))])
              for name in watch.channels for adapter in [CHANNELS[name]]}
     return Alert(texts, list(watch.mention))
 
@@ -1405,13 +1486,23 @@ def run_movie_watch(watch: MovieWatch, fetch: Callable[[str, dict], str], state:
 
 
 def movie_alert(watch: MovieWatch, movie: str, found: list, published: bool) -> Alert:
-    """One message for a batch of (date, title, Showtime); names the version when titles differ."""
+    """One message for a batch of (date, title, Showtime); tags each line with its version
+    (e.g. \u2728 Infinity Vision) when the batch covers more than one title."""
     titles = list(dict.fromkeys(title for _, title, _ in found))
+    bases = {split_title(title)[0] for title in titles}
+    if len(titles) == 1:
+        headline, tags = titles[0], {titles[0]: ""}
+    elif len(bases) == 1:
+        headline = bases.pop()
+        tags = {title: ("\u2728 " + split_title(title)[1]) if split_title(title)[1] else ""
+                for title in titles}
+    else:
+        headline = min(titles, key=len)
+        tags = {title: f"\u00b7 {title}" for title in titles}
     groups: dict = {}
     for target, title, st in found:
-        label = st.experience if len(titles) == 1 else f"{st.experience} \u00b7 {title}"
-        groups.setdefault(st.cinema, {}).setdefault(target, {}).setdefault(label, []).append(st)
-    headline = titles[0] if len(titles) == 1 else min(titles, key=len)
+        key = (st.experience, tags[title])
+        groups.setdefault(st.cinema, {}).setdefault(target, {}).setdefault(key, []).append(st)
     texts = {channel: CHANNELS[channel].mention_prefix(watch.mention) +
              format_movie_message(channel, headline, groups, len(found), published=published,
                                   more_to_come=published and watch.notify_on == "both")
@@ -1424,12 +1515,26 @@ def seat_alert(watch: SeatWatch, movie: str, target: date, st: Showtime,
     texts = {}
     for name in watch.channels:
         adapter = CHANNELS[name]
-        kind = "" if watch.category.casefold() == "any" else adapter.escape(watch.category) + " "
-        lines = [f"🪑 {len(labels)} {kind}{'seat' if len(labels) == 1 else 'seats'} free — {adapter.bold(movie)}",
-                 adapter.escape(st.cinema), f"{target:%A, %B} {target.day}, {target:%Y}",
-                 f"{adapter.escape(st.time)} — {adapter.escape(st.experience)}",
-                 f"Free seats: {len(labels)}", adapter.escape(", ".join(labels[:10]) + (", …" if len(labels) > 10 else "")),
-                 adapter.link(Showtime(time="Book now", href=st.href))]
+        experience = st.experience or ""
+        priority = is_priority(experience)
+        what = f"{experience.upper()} SEATS FREE" if priority else "SEATS FREE"
+        head = f"\U0001f4ba {adapter.bold(what)} \u00b7 {short_date(target)} {adapter.escape(st.time)}"
+        if experience and not priority:
+            head += f" \u00b7 {adapter.escape(experience)}"
+        kind = "" if watch.category.casefold() == "any" else watch.category + " "
+        count = f"{len(labels)} {kind}{'seat' if len(labels) == 1 else 'seats'} free"
+        shown, more = labels[:10], len(labels) - min(len(labels), 10)
+        screen = adapter.bold(experience) if priority else adapter.escape(experience)
+        lines = [head,
+                 f"\U0001f3ac {title_markup(adapter, movie)}",
+                 f"\U0001f4cd {adapter.escape(st.cinema)}",
+                 "",
+                 f"{screen_emoji(experience)} {screen} \u00b7 \U0001f4c5 {short_date(target)} \u00b7 "
+                 f"{clock(st.time)} {adapter.escape(st.time)}",
+                 f"\u2705 {adapter.bold(count)}",
+                 adapter.escape(" \u00b7 ".join(shown)) + (f" +{more} more" if more else ""),
+                 "",
+                 "\U0001f449 " + adapter.link(Showtime(time="Book this showing", href=st.href))]
         texts[name] = adapter.mention_prefix(watch.mention) + "\n".join(lines)
     return Alert(texts, list(watch.mention))
 

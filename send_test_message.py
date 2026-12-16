@@ -106,7 +106,10 @@ def _sample_movie_groups(watch: MovieWatch, today: date, bookable: bool) -> dict
 
 def _sample_title(watch) -> str:
     slug = next((slug for slugs in watch.movie.values() for slug in slugs), "")
-    return title_from_slug(slug or " ".join(next(iter(watch.match.values()))))
+    title = title_from_slug(slug or " ".join(next(iter(watch.match.values()))))
+    if title.endswith(" Infinity Vision"):
+        title = title[:-len(" Infinity Vision")] + " (Infinity Vision)"
+    return title
 
 
 def sample_movie_alert(watch: MovieWatch, today: date, published: bool = False) -> Alert:
@@ -132,9 +135,9 @@ def sample_seat_alert(watch: SeatWatch) -> Alert:
                   href="https://egy.voxcinemas.com/booking/0047-sample",
                   cinema=SITES[watch.site].cinema_names[watch.cinema_slug],
                   experience=(watch.experiences or ["IMAX"])[0])
-    labels = ["K-20", "K-19"] + [f"Sample-{i}" for i in range(3, watch.min_free + 1)]
+    labels = ["K-20", "K-19"] + [f"F-{i}" for i in range(10, 8 + max(watch.min_free, 14))]
     start = max(watch.start_date, date.today())
-    return seat_alert(watch, _sample_title(watch), start, st, labels[:watch.min_free])
+    return seat_alert(watch, _sample_title(watch), start, st, labels)
 
 
 def main(argv: "list[str]") -> int:
