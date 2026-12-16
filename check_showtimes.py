@@ -1425,7 +1425,7 @@ def seat_alert(watch: SeatWatch, movie: str, target: date, st: Showtime,
     for name in watch.channels:
         adapter = CHANNELS[name]
         kind = "" if watch.category.casefold() == "any" else adapter.escape(watch.category) + " "
-        lines = [f"🪑 {len(labels)} {kind}seats free — {adapter.bold(movie)}",
+        lines = [f"🪑 {len(labels)} {kind}{'seat' if len(labels) == 1 else 'seats'} free — {adapter.bold(movie)}",
                  adapter.escape(st.cinema), f"{target:%A, %B} {target.day}, {target:%Y}",
                  f"{adapter.escape(st.time)} — {adapter.escape(st.experience)}",
                  f"Free seats: {len(labels)}", adapter.escape(", ".join(labels[:10]) + (", …" if len(labels) > 10 else "")),
