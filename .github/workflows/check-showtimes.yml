@@ -45,21 +45,23 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
-        run: python check_showtimes.py
+        # run_check.py stays quiet about a one-off failed check and warns on Telegram
+        # after 3 in a row (see health.json); it runs check_showtimes.py inside.
+        run: python run_check.py
 
       # Runs even when the check exits 1: a partly failed run still delivers Alerts
       # for what succeeded, and skipping this step would re-send them every run.
       # Rebase before pushing so a concurrent human or bot commit can't drop state.
-      - name: Commit state.json if changed
+      - name: Commit state.json and health.json if changed
         if: ${{ !cancelled() }}
         run: |
-          if ! git diff --quiet state.json; then
+          if [ -n "$(git status --porcelain state.json health.json)" ]; then
             git config user.name  "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add state.json
+            git add state.json $(ls health.json 2>/dev/null)  # health.json exists only after a failed check
             git commit -m "chore: update notified_for state"
             git pull --rebase
             git push
           else
-            echo "state.json unchanged — nothing to commit"
+            echo "state.json and health.json unchanged — nothing to commit"
           fi
