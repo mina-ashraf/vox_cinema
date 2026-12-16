@@ -20,7 +20,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 from check_showtimes import (
     SITES,
@@ -84,40 +84,57 @@ def sample_date(watch: Watch) -> date:
 
 
 
-def sample_movie_alert(watch: MovieWatch, today: date) -> Alert:
-    """Build a plausible Movie watch Alert with the production formatter."""
+def _sample_movie_groups(watch: MovieWatch, today: date, bookable: bool) -> dict:
+    """Four plausible showtimes on the Watch's own Cinemas and screen types."""
     booking = "https://egy.voxcinemas.com/booking/0047-sample"
-    groups = {
-        "City Centre Almaza": {
-            today + timedelta(days=3): {
-                "Standard": [Showtime(time="1:45pm", href=f"{booking}1"),
-                             Showtime(time="5:00pm", href=f"{booking}2")],
-                "GOLD": [Showtime(time="8:00pm", href=f"{booking}3")],
-            },
-        },
-        "Mall of Egypt": {
-            today + timedelta(days=4): {
-                "IMAX": [Showtime(time="7:30pm", href=f"{booking}4")],
-            },
-        },
-    }
+    if watch.cinemas == "all":
+        cinemas = ["City Centre Almaza", "Mall of Egypt"]
+    else:
+        names = {slug: name for site in SITES.values() for slug, name in site.cinema_names.items()}
+        cinemas = [names[slug] for slug in watch.cinemas if slug in names][:2] or ["City Centre Almaza"]
+    screens = watch.experiences or ["Standard", "GOLD", "IMAX"]
+    pattern = [screens[0], screens[0], screens[1 % len(screens)], screens[2 % len(screens)]]
+    groups: dict = {}
+    for i, time in enumerate(["1:45pm", "5:00pm", "8:00pm", "7:30pm"]):
+        cinema = cinemas[0] if i < 3 or len(cinemas) == 1 else cinemas[1]
+        target = today + timedelta(days=3 if i < 3 else 4)
+        st = (Showtime(time=time, href=f"{booking}{i + 1}") if bookable
+              else Showtime(time=time, href="", soldout=True))
+        groups.setdefault(cinema, {}).setdefault(target, {}).setdefault(pattern[i], []).append(st)
+    return groups
+
+
+def _sample_title(watch) -> str:
     slug = next((slug for slugs in watch.movie.values() for slug in slugs), "")
-    if not slug:
-        slug = " ".join(next(iter(watch.match.values())))
+    return title_from_slug(slug or " ".join(next(iter(watch.match.values()))))
+
+
+def sample_movie_alert(watch: MovieWatch, today: date, published: bool = False) -> Alert:
+    """Build a plausible Movie watch Alert with the production formatter."""
+    groups = _sample_movie_groups(watch, today, bookable=not published)
     texts = {channel: CHANNELS[channel].mention_prefix(watch.mention) +
-             format_movie_message(channel, title_from_slug(slug), groups, 4)
+             format_movie_message(channel, _sample_title(watch), groups, 4, published=published,
+                                  more_to_come=published and watch.notify_on == "both")
              for channel in watch.channels}
     return Alert(texts=texts, mentions=list(watch.mention))
 
 
+def sample_movie_alerts(watch: MovieWatch, today: date) -> "list[Alert]":
+    """One sample per message the Watch can send: posted and/or bookable."""
+    kinds = {"bookable": [False], "published": [True], "both": [True, False]}[watch.notify_on]
+    return [sample_movie_alert(watch, today, published) for published in kinds]
+
+
 def sample_seat_alert(watch: SeatWatch) -> Alert:
     """Use the real seat formatter with clearly synthetic seat labels/booking identity."""
-    slug = next((slug for slugs in watch.movie.values() for slug in slugs), "")
-    movie = title_from_slug(slug or " ".join(next(iter(watch.match.values()))))
-    st = Showtime(time=watch.earliest, href="https://egy.voxcinemas.com/booking/0047-sample",
-                  cinema=SITES[watch.site].cinema_names[watch.cinema_slug], experience="IMAX")
+    time = datetime.strptime(watch.earliest, "%H:%M").strftime("%I:%M%p").lstrip("0").lower()
+    st = Showtime(time=time if watch.earliest >= "10:00" else "10:00pm",
+                  href="https://egy.voxcinemas.com/booking/0047-sample",
+                  cinema=SITES[watch.site].cinema_names[watch.cinema_slug],
+                  experience=(watch.experiences or ["IMAX"])[0])
     labels = ["K-20", "K-19"] + [f"Sample-{i}" for i in range(3, watch.min_free + 1)]
-    return seat_alert(watch, movie, watch.start_date, st, labels[:watch.min_free])
+    start = max(watch.start_date, date.today())
+    return seat_alert(watch, _sample_title(watch), start, st, labels[:watch.min_free])
 
 
 def main(argv: "list[str]") -> int:
@@ -137,13 +154,13 @@ def main(argv: "list[str]") -> int:
     failures = []
     for watch in watches:
         if isinstance(watch, SeatWatch):
-            alert = sample_seat_alert(watch)
+            alerts = [sample_seat_alert(watch)]
         elif isinstance(watch, MovieWatch):
-            alert = sample_movie_alert(watch, date.today())
+            alerts = sample_movie_alerts(watch, date.today())
         else:
             site = SITES[watch.site]
             headline = "is now bookable!" if watch.notify_on == "bookable" else "showtimes are live!"
-            alert = build_alert(
+            alerts = [build_alert(
                 watch=watch,
                 movie=title_from_slug(watch.movie_slug),
                 cinema=(title_from_slug(watch.cinema_slug) if watch.cinema_slug
@@ -152,17 +169,19 @@ def main(argv: "list[str]") -> int:
                 groups=sample_groups(watch),
                 soldout_label=site.soldout_label,
                 headline=headline,
-            )
-        texts = {}
-        for channel, text in alert.texts.items():
-            banner = BANNER.replace("<b>TEST</b>", CHANNELS[channel].bold("TEST"))
-            texts[channel] = banner + "\n\n" + text
-        log.info("[%s] sending sample to %s", watch.id, ", ".join(texts))
-        try:
-            send_alert(cfg, Alert(texts=texts, mentions=alert.mentions))
-        except Exception as exc:  # noqa: BLE001 — keep trying the other Watches
-            log.error("[%s] failed: %s", watch.id, exc)
-            failures.append(watch.id)
+            )]
+        for alert in alerts:
+            texts = {}
+            for channel, text in alert.texts.items():
+                banner = BANNER.replace("<b>TEST</b>", CHANNELS[channel].bold("TEST"))
+                texts[channel] = banner + "\n\n" + text
+            log.info("[%s] sending sample to %s", watch.id, ", ".join(texts))
+            try:
+                send_alert(cfg, Alert(texts=texts, mentions=alert.mentions))
+            except Exception as exc:  # noqa: BLE001 — keep trying the other Watches
+                log.error("[%s] failed: %s", watch.id, exc)
+                if watch.id not in failures:
+                    failures.append(watch.id)
 
     log.info("%d sample Alert(s) sent — check the configured Channels", len(watches) - len(failures))
     return 1 if failures else 0
