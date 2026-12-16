@@ -12,11 +12,21 @@ on:
 permissions:
   contents: write
 
+# One check at a time: a new run waits for the current one instead of overlapping it,
+# so the same alert can't be sent twice when checks are close together.
+concurrency:
+  group: check-showtimes
+  cancel-in-progress: false
+
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
+      # ref: main = start from the newest saved memory (state.json), even if this run waited in line.
       - uses: actions/checkout@v4
+        with:
+          ref: main
 
       - name: Set up Python
         uses: actions/setup-python@v5
