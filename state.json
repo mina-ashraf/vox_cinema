@@ -196,6 +196,10 @@
   },
   "notified_for": {},
   "seat_alerted": {
-    "doomsday-almaza-max-imax-seats": []
+    "doomsday-almaza-max-imax-seats": [
+      "0047-276937",
+      "0047-276958",
+      "0047-276971"
+    ]
   }
 }
